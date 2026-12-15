@@ -4,7 +4,7 @@ cd /d "%~dp0"
 
 set "APP_VERSION="
 for /f "usebackq delims=" %%v in (`powershell -NoProfile -Command "(Get-Content 'package.json' -Raw | ConvertFrom-Json).version"`) do set "APP_VERSION=%%v"
-if "%APP_VERSION%"=="" set "APP_VERSION=2.3.2"
+if "%APP_VERSION%"=="" set "APP_VERSION=2.3.3"
 
 echo ========================================================
 echo   Membangun File Executable (.exe) MusicGit v%APP_VERSION%

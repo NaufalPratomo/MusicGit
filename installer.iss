@@ -3,7 +3,7 @@
 
 #define MyAppName "MusicGit"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.3.2"
+  #define MyAppVersion "2.3.3"
 #endif
 #define MyAppPublisher "Naufal Pratomo"
 #define MyAppURL "https://github.com/NaufalPratomo/MusicGit"

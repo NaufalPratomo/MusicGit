@@ -20,7 +20,7 @@ from typing import Tuple, Dict, Any, Optional
 
 logger = logging.getLogger("musicgit.updater")
 
-CURRENT_VERSION = "2.3.2"
+CURRENT_VERSION = "2.3.3"
 GITHUB_REPO = "NaufalPratomo/MusicGit"
 
 
