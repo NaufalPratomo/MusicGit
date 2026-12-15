@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -24,12 +25,6 @@ from .providers import get_provider_for_url
 logger = logging.getLogger("downloader")
 
 ACTIVE_JOBS: Dict[str, Dict[str, Any]] = {}
-
-DEFAULT_EXTRACTOR_ARGS = {
-    "youtube": {
-        "player_client": ["android", "ios", "mweb", "web"],
-    }
-}
 
 
 class PlaylistDownloader:
@@ -262,12 +257,15 @@ class PlaylistDownloader:
                     "socket_timeout": 30,
                     "retries": 10,
                     "fragment_retries": 10,
-                    "extractor_args": DEFAULT_EXTRACTOR_ARGS,
                     "http_headers": {
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
                         "Accept-Language": "en-US,en;q=0.9",
                     },
                 }
+
+                node_path = shutil.which("node")
+                if node_path:
+                    ydl_opts["js_runtimes"] = {"node": {"path": node_path}}
 
                 if ffmpeg_path:
                     ydl_opts["ffmpeg_location"] = ffmpeg_path

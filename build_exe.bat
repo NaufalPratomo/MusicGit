@@ -1,8 +1,13 @@
 @echo off
 title Build MusicGit Desktop EXE (Windows)
 cd /d "%~dp0"
+
+set "APP_VERSION="
+for /f "usebackq delims=" %%v in (`powershell -NoProfile -Command "(Get-Content 'package.json' -Raw | ConvertFrom-Json).version"`) do set "APP_VERSION=%%v"
+if "%APP_VERSION%"=="" set "APP_VERSION=2.3.2"
+
 echo ========================================================
-echo   Membangun File Executable (.exe) MusicGit Desktop App
+echo   Membangun File Executable (.exe) MusicGit v%APP_VERSION%
 echo ========================================================
 echo.
 
@@ -31,7 +36,7 @@ if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ffmpeg.exe" (
 echo.
 echo 5. Menyinkronkan APK Android terbaru jika tersedia...
 if exist "android\app\build\outputs\apk\debug\app-debug.apk" (
-    copy /Y "android\app\build\outputs\apk\debug\app-debug.apk" "dist\MusicGit-v2.3.1-Android.apk"
+    copy /Y "android\app\build\outputs\apk\debug\app-debug.apk" "dist\MusicGit-v%APP_VERSION%-Android.apk"
 )
 
 echo.
@@ -44,9 +49,9 @@ if exist "%USERPROFILE%\AppData\Local\Programs\Inno Setup 6\iscc.exe" set "ISCC_
 
 if "%ISCC_EXE%"=="" goto NO_INNO
 echo    Inno Setup ditemukan: %ISCC_EXE%
-echo    Mengompilasi dist\MusicGit-v2.3.1-Setup.exe...
-"%ISCC_EXE%" installer.iss
-echo    File Installer: dist\MusicGit-v2.3.1-Setup.exe
+echo    Mengompilasi dist\MusicGit-v%APP_VERSION%-Setup.exe...
+"%ISCC_EXE%" "/DMyAppVersion=%APP_VERSION%" installer.iss
+echo    File Installer: dist\MusicGit-v%APP_VERSION%-Setup.exe
 goto INNO_DONE
 
 :NO_INNO
@@ -58,8 +63,8 @@ echo.
 echo ========================================================
 echo   BUILD DESKTOP WINDOWS SELESAI!
 echo   Folder App : dist\MusicGit\MusicGit.exe
-if exist "dist\MusicGit-v2.3.1-Setup.exe" echo   Installer  : dist\MusicGit-v2.3.1-Setup.exe
-if exist "dist\MusicGit-v2.3.1-Android.apk" echo   Android    : dist\MusicGit-v2.3.1-Android.apk
+if exist "dist\MusicGit-v%APP_VERSION%-Setup.exe" echo   Installer  : dist\MusicGit-v%APP_VERSION%-Setup.exe
+if exist "dist\MusicGit-v%APP_VERSION%-Android.apk" echo   Android    : dist\MusicGit-v%APP_VERSION%-Android.apk
 echo ========================================================
 
 

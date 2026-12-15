@@ -20,8 +20,8 @@ from typing import Tuple, Dict, Any, Optional
 
 logger = logging.getLogger("musicgit.updater")
 
-CURRENT_VERSION = "2.3.1"
-GITHUB_REPO = "naufalpratomo/yt-playlist-downloader"
+CURRENT_VERSION = "2.3.2"
+GITHUB_REPO = "NaufalPratomo/MusicGit"
 
 
 def get_installed_exe_path() -> str:

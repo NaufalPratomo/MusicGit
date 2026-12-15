@@ -5,6 +5,7 @@ Extracts YouTube playlists, music albums, and single videos using yt-dlp.
 
 import logging
 import re
+import shutil
 from typing import Any, Dict, List
 import yt_dlp
 
@@ -16,12 +17,6 @@ logger = logging.getLogger("provider.youtube")
 YOUTUBE_REGEX = re.compile(
     r"(https?://)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/(watch\?v=|playlist\?list=|embed/|v/|shorts/)?([a-zA-Z0-9_-]+)"
 )
-
-DEFAULT_EXTRACTOR_ARGS = {
-    "youtube": {
-        "player_client": ["android", "ios", "mweb", "web"],
-    }
-}
 
 
 class YouTubeProvider(BaseProvider):
@@ -41,8 +36,11 @@ class YouTubeProvider(BaseProvider):
             "ignoreerrors": True,
             "nocheckcertificate": True,
             "geo_bypass": True,
-            "extractor_args": DEFAULT_EXTRACTOR_ARGS,
         }
+
+        node_path = shutil.which("node")
+        if node_path:
+            ydl_opts["js_runtimes"] = {"node": {"path": node_path}}
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)

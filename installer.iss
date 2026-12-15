@@ -1,10 +1,12 @@
 ; Inno Setup Script for MusicGit Desktop App
-; Compile using Inno Setup (iscc.exe installer.iss) to generate dist\MusicGit-v2.3.1-Setup.exe
+; Compile using Inno Setup (iscc.exe installer.iss) to generate dist\MusicGit-v<MyAppVersion>-Setup.exe
 
 #define MyAppName "MusicGit"
-#define MyAppVersion "2.3.1"
+#ifndef MyAppVersion
+  #define MyAppVersion "2.3.2"
+#endif
 #define MyAppPublisher "Naufal Pratomo"
-#define MyAppURL "https://github.com/naufalpratomo/yt-playlist-downloader"
+#define MyAppURL "https://github.com/NaufalPratomo/MusicGit"
 #define MyAppExeName "MusicGit.exe"
 
 [Setup]
@@ -18,7 +20,7 @@ AppUpdatesURL={#MyAppURL}
 DefaultDirName={userappdata}\Programs\{#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=dist
-OutputBaseFilename=MusicGit-v2.3.1-Setup
+OutputBaseFilename=MusicGit-v{#MyAppVersion}-Setup
 SetupIconFile=app_icon.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
