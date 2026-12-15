@@ -1720,7 +1720,7 @@ class LibraryEngine {
       const localUrls = new Set((MusicGitState.playlists || []).map((p) => p.remote_url).filter(Boolean));
 
       gridCloud.innerHTML = cloudList
-        .map((cp) => {
+        .map((cp, idx) => {
           const isLocal = localUrls.has(cp.remote_url);
           const statusBadge = isLocal
             ? `<span class="pill pill-success pill-xs" style="background: rgba(34, 197, 94, 0.15); color: #22c55e; border: 1px solid rgba(34, 197, 94, 0.3);">Tersimpan di Lokal</span>`
@@ -1728,7 +1728,7 @@ class LibraryEngine {
 
           const actionBtn = isLocal
             ? `<button type="button" class="btn btn-secondary btn-sm btn-open-local-pl" data-remote="${this._escape(cp.remote_url)}" style="width: 100%;">Buka Playlist</button>`
-            : `<button type="button" class="btn btn-accent btn-sm btn-download-cloud-pl" data-url="${this._escape(cp.remote_url)}" data-title="${this._escape(cp.title)}" style="width: 100%;">Download ke Lokal</button>`;
+            : `<button type="button" class="btn btn-accent btn-sm btn-download-cloud-pl" data-idx="${idx}" data-url="${this._escape(cp.remote_url)}" data-title="${this._escape(cp.title)}" style="width: 100%;">Download ke Lokal</button>`;
 
           const coverHtml = cp.cover_url
             ? `<img src="${cp.cover_url}" alt="${this._escape(cp.title)}" class="card-cover-img" onerror="this.outerHTML='<div class=\\'card-cover-fallback\\'><svg viewBox=\\'0 0 24 24\\' fill=\\'none\\' stroke=\\'currentColor\\' stroke-width=\\'1.5\\'><polygon points=\\'12 2 2 7 12 12 22 7 12 2\\'></polygon><polyline points=\\'2 17 12 22 22 17\\'></polyline><polyline points=\\'2 12 12 17 22 12\\'></polyline></svg></div>'">`
@@ -1779,14 +1779,28 @@ class LibraryEngine {
       });
 
       gridCloud.querySelectorAll(".btn-download-cloud-pl").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const url = btn.dataset.url;
-          if (url) {
-            ViewController.switchView("view-downloader");
-            const urlInput = document.getElementById("input-playlist-url");
-            if (urlInput) {
-              urlInput.value = url;
-              urlInput.focus();
+        btn.addEventListener("click", async () => {
+          const idx = parseInt(btn.dataset.idx, 10);
+          const cp = Number.isInteger(idx) ? cloudList[idx] : null;
+          const url = (cp && cp.remote_url) || btn.dataset.url || "";
+          const hasSnapshot = cp && Array.isArray(cp.tracks_snapshot) && cp.tracks_snapshot.length > 0;
+
+          ViewController.switchView("view-downloader");
+          const urlInput = document.getElementById("input-yt-url");
+          if (urlInput && url) {
+            urlInput.value = url;
+            urlInput.dispatchEvent(new Event("input"));
+            urlInput.focus();
+          }
+
+          if (window.DownloaderEngine) {
+            if (url) {
+              const ok = await window.DownloaderEngine.analyze(url, { silentError: hasSnapshot });
+              if (!ok && hasSnapshot) {
+                window.DownloaderEngine.loadFromSnapshot(cp);
+              }
+            } else if (hasSnapshot) {
+              window.DownloaderEngine.loadFromSnapshot(cp);
             }
           }
         });
@@ -1934,17 +1948,24 @@ class LibraryEngine {
 
     const existingCount = (playlist.tracks ? playlist.tracks.length : (playlist.track_count || 0));
     const payload = {
-      tracks: newTracks.map((t, idx) => ({
-        index: existingCount + idx + 1,
-        id: t.id,
-        url: t.url || `https://www.youtube.com/watch?v=${t.id}`,
-        title: t.title,
-        artist: t.artist || "Unknown Artist",
-        duration: t.duration || 0,
-        duration_formatted: t.duration_formatted || "--:--",
-        thumbnail: t.thumbnail || "",
-        selected: true,
-      })),
+      tracks: newTracks.map((t, idx) => {
+        const provider = t.provider || "youtube";
+        const fallbackUrl = provider === "youtube" && t.id ? `https://www.youtube.com/watch?v=${t.id}` : "";
+        return {
+          index: existingCount + idx + 1,
+          id: t.id,
+          url: t.url || fallbackUrl,
+          title: t.title,
+          artist: t.artist || "Unknown Artist",
+          album: t.album || playlist.name || null,
+          duration: t.duration || 0,
+          duration_formatted: t.duration_formatted || "--:--",
+          thumbnail: t.thumbnail || "",
+          selected: true,
+          provider,
+          search_query: t.search_query || null,
+        };
+      }),
       playlist_title: playlist.name,
       output_base_dir: playlist.folder_path,
       target_folder: playlist.folder_path,
@@ -2200,8 +2221,27 @@ class DownloaderSyncEngine {
     }
   }
 
-  async analyze(url) {
-    if (!url) return;
+  _renderAnalyzedBanner(data) {
+    MusicGitState.analyzedData = data;
+
+    const providerLabel = (data.provider || "youtube").toUpperCase();
+    document.getElementById("dl-banner-title").textContent = data.title;
+    document.getElementById("dl-banner-author").textContent = data.uploader ? `[${providerLabel}] ${data.uploader}` : `[${providerLabel}]`;
+    document.getElementById("dl-banner-count").textContent = `${data.total_tracks || data.track_count || (data.tracks ? data.tracks.length : 0)} ${I18nManager.t("lib_songs_suffix")}`;
+    document.getElementById("dl-banner-duration").textContent = data.total_duration_formatted || "--:--";
+    document.getElementById("input-dl-album").value = data.title;
+    document.getElementById("input-dl-subfolder").value = data.title;
+
+    if (data.thumbnail) {
+      document.getElementById("dl-banner-thumb").src = data.thumbnail;
+    }
+
+    this._renderAnalyzedTracks();
+    this.resultSection.classList.remove("hidden");
+  }
+
+  async analyze(url, opts = {}) {
+    if (!url) return false;
     this.spinner.classList.remove("hidden");
     this.resultSection.classList.add("hidden");
 
@@ -2216,27 +2256,56 @@ class DownloaderSyncEngine {
         throw new Error(err.detail || "Gagal menganalisis URL");
       }
       const data = await res.json();
-      MusicGitState.analyzedData = data;
-
-      const providerLabel = (data.provider || "youtube").toUpperCase();
-      document.getElementById("dl-banner-title").textContent = data.title;
-      document.getElementById("dl-banner-author").textContent = data.uploader ? `[${providerLabel}] ${data.uploader}` : `[${providerLabel}]`;
-      document.getElementById("dl-banner-count").textContent = `${data.total_tracks || data.track_count || (data.tracks ? data.tracks.length : 0)} ${I18nManager.t("lib_songs_suffix")}`;
-      document.getElementById("dl-banner-duration").textContent = data.total_duration_formatted || "--:--";
-      document.getElementById("input-dl-album").value = data.title;
-      document.getElementById("input-dl-subfolder").value = data.title;
-
-      if (data.thumbnail) {
-        document.getElementById("dl-banner-thumb").src = data.thumbnail;
-      }
-
-      this._renderAnalyzedTracks();
-      this.resultSection.classList.remove("hidden");
+      this._renderAnalyzedBanner(data);
+      return true;
     } catch (err) {
-      alert(err.message);
+      if (!opts.silentError) {
+        alert(err.message);
+      }
+      return false;
     } finally {
       this.spinner.classList.add("hidden");
     }
+  }
+
+  loadFromSnapshot(cloudPlaylist) {
+    const rawTracks = Array.isArray(cloudPlaylist?.tracks_snapshot) ? cloudPlaylist.tracks_snapshot : [];
+    if (rawTracks.length === 0) return false;
+
+    const provider = cloudPlaylist.provider || "cloud";
+    const cover = cloudPlaylist.cover_url || "";
+    const tracks = rawTracks.map((t, idx) => {
+      const title = t.title || `Track ${idx + 1}`;
+      const artist = t.artist || "Unknown Artist";
+      const dur = Number(t.duration) || 0;
+      const mins = Math.floor(dur / 60);
+      const secs = Math.floor(dur % 60);
+      return {
+        index: idx + 1,
+        id: t.id || `cloud_${idx + 1}`,
+        url: t.url || "",
+        title,
+        artist,
+        album: t.album || cloudPlaylist.title || "Cloud Playlist",
+        duration: dur,
+        duration_formatted: dur > 0 ? `${mins}:${String(secs).padStart(2, "0")}` : "--:--",
+        thumbnail: t.thumbnail || cover,
+        selected: true,
+        provider: t.provider || provider,
+        search_query: t.search_query || `${artist} - ${title}`.replace(/^Unknown Artist - /, ""),
+      };
+    });
+
+    this._renderAnalyzedBanner({
+      is_playlist: true,
+      title: cloudPlaylist.title || "Cloud Playlist",
+      uploader: "Cadangan Cloud",
+      track_count: tracks.length,
+      thumbnail: cover,
+      provider,
+      tracks,
+    });
+    return true;
   }
 
   _renderAnalyzedTracks() {
@@ -3383,9 +3452,15 @@ const I18nManager = {
     }
   },
 
-  t(key) {
+  t(key, params = null) {
     const dict = I18N_DICTIONARY[this.currentLang] || I18N_DICTIONARY.id;
-    return dict[key] || key;
+    let text = dict[key] || key;
+    if (params && typeof params === "object") {
+      for (const [k, v] of Object.entries(params)) {
+        text = text.replace(new RegExp(`\\{${k}\\}`, "g"), v ?? "");
+      }
+    }
+    return text;
   },
 
   applyLanguage(lang) {

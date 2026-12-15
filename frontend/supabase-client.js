@@ -244,6 +244,10 @@ class SupabaseSyncManager {
           });
           return refreshed.access_token;
         }
+        if (res.status === 400 || res.status === 401) {
+          this._saveSession(null);
+          return null;
+        }
       } catch (err) {
         console.warn("Gagal memperbarui token Supabase:", err);
       }
