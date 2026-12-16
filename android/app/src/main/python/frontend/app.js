@@ -1888,8 +1888,40 @@ class LibraryEngine {
       if (data.new_tracks.length > 0) {
         downloadBtn.disabled = false;
         downloadBtn.onclick = () => {
-          this._startSyncDownload(playlist, data.new_tracks);
+          this._startSyncDownload(playlist, data.new_tracks, data);
         };
+      } else if (Array.isArray(data.all_comparison) && data.all_comparison.length > 0) {
+        // Even with 0 new tracks, align local file numbering if out of sync with remote order
+        const needsReorder = data.all_comparison.some((t) => {
+          if (!t.is_existing || !t.matching_file) return false;
+          const m = String(t.matching_file).match(/^(\d+)(?:\.\s+|\s+-\s+|\s+)/);
+          const curNum = m ? parseInt(m[1], 10) : null;
+          return curNum !== t.index;
+        });
+        if (needsReorder) {
+          fetch("/api/sync-reorder", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              folder_path: playlist.folder_path,
+              all_comparison: data.all_comparison.map((t) => ({
+                index: t.index,
+                id: t.id,
+                matching_file: t.matching_file,
+                is_existing: t.is_existing,
+              })),
+              filename_template: MusicGitState.config.defaultTemplate || "{num2}. {title}.mp3",
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then(async (reorderRes) => {
+              if (reorderRes && reorderRes.renamed_count > 0) {
+                await this.openPlaylist(playlist.folder_path);
+                await this.loadPlaylists();
+              }
+            })
+            .catch(console.warn);
+        }
       }
 
       tbody.innerHTML = data.all_comparison
@@ -1913,7 +1945,7 @@ class LibraryEngine {
     }
   }
 
-  async _startSyncDownload(playlist, newTracks) {
+  async _startSyncDownload(playlist, newTracks, syncData = null) {
     const downloadBtn = document.getElementById("btn-execute-sync-download");
     const cancelBtn = document.getElementById("btn-cancel-modal-sync");
     const closeBtn = document.getElementById("btn-close-modal-sync");
@@ -1933,6 +1965,18 @@ class LibraryEngine {
       progBar.style.backgroundColor = "var(--accent-primary)";
     }
 
+    const compactComparison = syncData && Array.isArray(syncData.all_comparison)
+      ? syncData.all_comparison.map((t) => ({
+          index: t.index,
+          id: t.id,
+          matching_file: t.matching_file,
+          is_existing: t.is_existing,
+        }))
+      : null;
+
+    const totalRemoteTracks = (syncData && (syncData.total_remote_tracks || syncData.total_playlist_tracks))
+      || (compactComparison ? compactComparison.length : newTracks.length);
+
     const options = {
       folder_name: playlist.name,
       folder_path: playlist.folder_path,
@@ -1944,15 +1988,16 @@ class LibraryEngine {
       fetch_lyrics: true,
       save_lrc_file: true,
       language: I18nManager.currentLang,
+      total_tracks: totalRemoteTracks,
+      sync_comparison: compactComparison,
     };
 
-    const existingCount = (playlist.tracks ? playlist.tracks.length : (playlist.track_count || 0));
     const payload = {
       tracks: newTracks.map((t, idx) => {
         const provider = t.provider || "youtube";
         const fallbackUrl = provider === "youtube" && t.id ? `https://www.youtube.com/watch?v=${t.id}` : "";
         return {
-          index: existingCount + idx + 1,
+          index: t.index || (idx + 1),
           id: t.id,
           url: t.url || fallbackUrl,
           title: t.title,
@@ -2404,7 +2449,7 @@ class DownloaderSyncEngine {
     }
   }
 
-  async startDownloadCustom(newTracks, playlistTitle, targetFolderPath, remoteUrl = null) {
+  async startDownloadCustom(newTracks, playlistTitle, targetFolderPath, remoteUrl = null, syncMeta = null) {
     if (remoteUrl && this.urlInput) {
       this.urlInput.value = remoteUrl;
     }
@@ -2413,21 +2458,44 @@ class DownloaderSyncEngine {
     const albumInput = document.getElementById("input-dl-album");
     if (albumInput) albumInput.value = playlistTitle;
 
+    const compactComparison = syncMeta && Array.isArray(syncMeta.all_comparison)
+      ? syncMeta.all_comparison.map((t) => ({
+          index: t.index,
+          id: t.id,
+          matching_file: t.matching_file,
+          is_existing: t.is_existing,
+        }))
+      : null;
+
+    const totalRemoteTracks = (syncMeta && (syncMeta.total_remote_tracks || syncMeta.total_playlist_tracks))
+      || (compactComparison ? compactComparison.length : newTracks.length);
+
     const options = {
       folder_name: playlistTitle,
       folder_path: targetFolderPath || null,
       target_folder: targetFolderPath || null,
       bitrate: MusicGitState.config.defaultBitrate || "192",
-      filename_template: MusicGitState.config.defaultTemplate || "{num}. {title}-{id}.mp3",
+      filename_template: MusicGitState.config.defaultTemplate || "{num2}. {title}.mp3",
       embed_cover: true,
       save_cover_file: true,
       fetch_lyrics: true,
       save_lrc_file: true,
       language: I18nManager.currentLang,
+      total_tracks: totalRemoteTracks,
+      sync_comparison: compactComparison,
     };
 
     const payload = {
-      tracks: newTracks.map((t, idx) => ({ ...t, selected: true, index: idx + 1 })),
+      tracks: newTracks.map((t, idx) => {
+        const provider = t.provider || "youtube";
+        const fallbackUrl = provider === "youtube" && t.id ? `https://www.youtube.com/watch?v=${t.id}` : "";
+        return {
+          ...t,
+          url: t.url || fallbackUrl,
+          selected: true,
+          index: t.index || (idx + 1),
+        };
+      }),
       playlist_title: playlistTitle,
       output_base_dir: targetFolderPath || null,
       target_folder: targetFolderPath || null,
@@ -2541,6 +2609,15 @@ class DownloaderSyncEngine {
             // Live auto-refresh library
             if (window.LibraryManagerEngine) {
               window.LibraryManagerEngine.refreshCurrentView();
+            }
+            const tagSyncResult = document.getElementById("tagmgr-sync-result");
+            if (tagSyncResult && !tagSyncResult.classList.contains("hidden")) {
+              const newCntEl = document.getElementById("tagmgr-diff-new-count");
+              const btnNumEl = document.getElementById("tagmgr-diff-btn-num");
+              const syncBtnEl = document.getElementById("btn-tagmgr-download-new-only");
+              if (newCntEl) newCntEl.textContent = "0";
+              if (btnNumEl) btnNumEl.textContent = "0";
+              if (syncBtnEl) syncBtnEl.disabled = true;
             }
           } else {
             // Visual change on failed
@@ -2805,8 +2882,9 @@ class TagManagerEngine {
 
         if (data.new_tracks.length > 0) {
           document.getElementById("btn-tagmgr-download-new-only").onclick = () => {
+            const folderTitle = data.playlist_title || folder.split(/[/\\]/).pop() || "Sync Playlist";
             ViewController.switchView("view-downloader");
-            DownloaderEngine.startDownloadCustom(data.new_tracks, "Sync Playlist", folder);
+            DownloaderEngine.startDownloadCustom(data.new_tracks, folderTitle, folder, url, data);
           };
         }
       } catch (err) {

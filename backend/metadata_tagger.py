@@ -20,6 +20,7 @@ from mutagen.id3 import (
     TPE1,
     TPE2,
     TRCK,
+    TXXX,
     USLT,
     ID3NoHeaderError,
 )
@@ -167,12 +168,13 @@ class MetadataTagger:
         genre: Optional[str] = None,
         cover_bytes: Optional[bytes] = None,
         lyrics_text: Optional[str] = None,
+        track_id: Optional[str] = None,
     ) -> bool:
         """Apply complete MP4/M4A metadata tags using Mutagen."""
         if not os.path.exists(file_path):
             return False
         try:
-            from mutagen.mp4 import MP4, MP4Cover
+            from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
             audio = MP4(file_path)
             audio["\xa9nam"] = [title]
             audio["\xa9ART"] = [artist]
@@ -193,6 +195,8 @@ class MetadataTagger:
                 audio["covr"] = [MP4Cover(cover_bytes, imageformat=MP4Cover.FORMAT_JPEG)]
             if lyrics_text:
                 audio["\xa9lyr"] = [lyrics_text]
+            if track_id:
+                audio["----:com.apple.iTunes:MUSICGIT_ID"] = [MP4FreeForm(str(track_id).encode("utf-8"))]
             audio.save()
             return True
         except Exception as e:
@@ -213,6 +217,7 @@ class MetadataTagger:
         genre: Optional[str] = None,
         cover_bytes: Optional[bytes] = None,
         lyrics_text: Optional[str] = None,
+        track_id: Optional[str] = None,
     ) -> bool:
         """Universal tagger dispatcher for MP3, M4A, and other formats."""
         if file_path.lower().endswith((".m4a", ".mp4")):
@@ -229,6 +234,7 @@ class MetadataTagger:
                 genre=genre,
                 cover_bytes=cover_bytes,
                 lyrics_text=lyrics_text,
+                track_id=track_id,
             )
         return MetadataTagger.apply_id3_tags(
             file_path=file_path,
@@ -243,6 +249,7 @@ class MetadataTagger:
             genre=genre,
             cover_bytes=cover_bytes,
             lyrics_text=lyrics_text,
+            track_id=track_id,
         )
 
     @staticmethod
@@ -259,6 +266,7 @@ class MetadataTagger:
         genre: Optional[str] = None,
         cover_bytes: Optional[bytes] = None,
         lyrics_text: Optional[str] = None,
+        track_id: Optional[str] = None,
     ) -> bool:
         """
         Apply complete ID3v2.3 tags to an MP3 file using Mutagen.
@@ -341,6 +349,16 @@ class MetadataTagger:
                     )
                 )
 
+            # 11. Embedded MusicGit source track ID for reliable sync matching
+            if track_id:
+                tags.add(
+                    TXXX(
+                        encoding=3,
+                        desc="MUSICGIT_ID",
+                        text=str(track_id),
+                    )
+                )
+
             # Save tags with ID3v2.3 compatibility (safest for Windows Explorer and Media Player)
             audio.save(v2_version=3)
             logger.info(f"Successfully applied ID3 tags to {file_path}")
@@ -370,22 +388,69 @@ class MetadataTagger:
         return clean_title, clean_artist, yt_id
 
     @staticmethod
+    def update_track_number_tag(
+        file_path: str,
+        track_number: int,
+        total_tracks: Optional[int] = None,
+    ) -> bool:
+        """Update only the track number tag (TRCK / trkn) on an existing MP3 or MP4/M4A file."""
+        if not os.path.exists(file_path):
+            return False
+        try:
+            if file_path.lower().endswith((".m4a", ".mp4")):
+                from mutagen.mp4 import MP4
+                audio = MP4(file_path)
+                total = int(total_tracks) if total_tracks and total_tracks > 1 else 0
+                audio["trkn"] = [(int(track_number), total)]
+                audio.save()
+                return True
+            if file_path.lower().endswith(".mp3"):
+                try:
+                    audio = MP3(file_path, ID3=ID3)
+                except Exception:
+                    audio = MP3(file_path)
+                    audio.add_tags()
+                if audio.tags is None:
+                    audio.add_tags()
+                track_str = (
+                    f"{track_number}/{total_tracks}"
+                    if total_tracks and total_tracks > 1
+                    else str(track_number)
+                )
+                audio.tags.add(TRCK(encoding=3, text=track_str))
+                audio.save(v2_version=3)
+                return True
+        except Exception as e:
+            logger.debug(f"Could not update track number tag for {file_path}: {e}")
+        return False
+
+    @staticmethod
     def scan_folder(folder_path: str) -> Dict[str, Any]:
         """
-        Inspect all MP3 files in a folder and return detailed metadata analysis,
+        Inspect all audio files in a folder and return detailed metadata analysis,
         including missing tags, cover art, lyrics, and health score.
         """
         if not os.path.exists(folder_path):
             return {"success": False, "error": f"Folder tidak ditemukan: {folder_path}"}
 
+        track_map = {}
         try:
             from pathlib import Path
-            from .library_manager import library_manager
+            from .library_manager import library_manager, AUDIO_EXTENSIONS
             library_manager.heal_nested_playlist_folder(Path(folder_path))
+            library_manager.heal_mp4_audio_files(Path(folder_path))
+            meta = library_manager._read_musicgit_meta(Path(folder_path))
+            if isinstance(meta.get("track_map"), dict):
+                track_map = meta["track_map"]
+            audio_exts = AUDIO_EXTENSIONS
         except Exception:
-            pass
+            audio_exts = {".mp3", ".m4a", ".aac", ".opus", ".webm", ".flac", ".ogg", ".wav", ".mp4"}
 
-        mp3_files = [f for f in os.listdir(folder_path) if f.lower().endswith(".mp3")]
+        mp3_files = [
+            f for f in os.listdir(folder_path)
+            if os.path.isfile(os.path.join(folder_path, f))
+            and os.path.splitext(f)[1].lower() in audio_exts
+        ]
         if not mp3_files:
             return {
                 "success": True,
@@ -405,7 +470,7 @@ class MetadataTagger:
 
         def sort_key(name):
             match = re.match(r"^(\d+)", name)
-            return (int(match.group(1)), name) if match else (9999, name)
+            return (int(match.group(1)), name.lower()) if match else (999999, name.lower())
 
         mp3_files.sort(key=sort_key)
         total_files = len(mp3_files)
@@ -431,7 +496,9 @@ class MetadataTagger:
         for idx, filename in enumerate(mp3_files, start=1):
             file_path = os.path.join(folder_path, filename)
             s_title, s_artist, yt_id = MetadataTagger.parse_filename_metadata(filename)
-            
+            if not yt_id and filename in track_map:
+                yt_id = track_map[filename]
+
             title = s_title
             artist = s_artist
             album = ""
@@ -446,9 +513,10 @@ class MetadataTagger:
                 has_lyrics = True
 
             try:
-                audio = MP3(file_path, ID3=ID3)
-                if audio.tags:
+                audio = mutagen.File(file_path)
+                if audio and audio.tags:
                     tags = audio.tags
+                    # ID3 tags (MP3)
                     if "TIT2" in tags and str(tags["TIT2"]).strip():
                         title = str(tags["TIT2"]).strip()
                     if "TPE1" in tags and str(tags["TPE1"]).strip():
@@ -463,6 +531,33 @@ class MetadataTagger:
                         has_cover = True
                     if "USLT:" in tags or any(k.startswith("USLT") for k in tags.keys()):
                         has_lyrics = True
+                    if not yt_id and "TXXX:MUSICGIT_ID" in tags:
+                        val = str(tags["TXXX:MUSICGIT_ID"]).strip()
+                        if val:
+                            yt_id = val
+
+                    # MP4 / M4A tags
+                    if "\xa9nam" in tags and tags["\xa9nam"]:
+                        title = str(tags["\xa9nam"][0]).strip()
+                    if "\xa9ART" in tags and tags["\xa9ART"]:
+                        artist = str(tags["\xa9ART"][0]).strip()
+                    if "\xa9alb" in tags and tags["\xa9alb"]:
+                        album = str(tags["\xa9alb"][0]).strip()
+                    if "aART" in tags and tags["aART"]:
+                        album_artist = str(tags["aART"][0]).strip()
+                    if "trkn" in tags and tags["trkn"]:
+                        try:
+                            t_cur, t_tot = tags["trkn"][0]
+                            track_str = f"{t_cur}/{t_tot or total_files}"
+                        except Exception:
+                            pass
+                    if "covr" in tags:
+                        has_cover = True
+                    if "\xa9lyr" in tags:
+                        has_lyrics = True
+                    if not yt_id and "----:com.apple.iTunes:MUSICGIT_ID" in tags and tags["----:com.apple.iTunes:MUSICGIT_ID"]:
+                        raw_id = tags["----:com.apple.iTunes:MUSICGIT_ID"][0]
+                        yt_id = raw_id.decode("utf-8", errors="ignore") if isinstance(raw_id, (bytes, bytearray)) else str(raw_id)
             except Exception:
                 pass
 

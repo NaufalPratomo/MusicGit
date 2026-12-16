@@ -116,6 +116,8 @@ class DownloadOptions(BaseModel):
     album_artist: Optional[str] = None
     is_compilation: Optional[bool] = None
     language: Optional[str] = None
+    total_tracks: Optional[int] = None
+    sync_comparison: Optional[List[Dict[str, Any]]] = None
 
 
 class FixFolderTagsRequest(BaseModel):
@@ -145,6 +147,12 @@ class RepairFolderRequest(BaseModel):
 class SyncPlaylistRequest(BaseModel):
     playlist_url: str
     folder_path: str
+
+
+class SyncReorderRequest(BaseModel):
+    folder_path: str
+    all_comparison: List[Dict[str, Any]]
+    filename_template: Optional[str] = None
 
 
 class LinkRemoteRequest(BaseModel):
@@ -520,6 +528,26 @@ async def sync_playlist(req: SyncPlaylistRequest):
         return res
     except Exception as e:
         logger.error(f"Failed to sync playlist with folder: {e}", exc_info=True)
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/sync-reorder")
+async def sync_reorder(req: SyncReorderRequest):
+    """Reorder and renumber existing local tracks to match remote playlist order."""
+    folder = req.folder_path.strip()
+    if not folder or not os.path.exists(folder):
+        raise HTTPException(status_code=400, detail="Folder lokal tidak ditemukan.")
+
+    try:
+        res = await asyncio.to_thread(
+            downloader.reorder_synced_folder,
+            folder_path=folder,
+            all_comparison=req.all_comparison,
+            filename_template=req.filename_template,
+        )
+        return {"success": True, **res}
+    except Exception as e:
+        logger.error(f"Failed to reorder synced folder {folder}: {e}", exc_info=True)
         raise HTTPException(status_code=400, detail=str(e))
 
 

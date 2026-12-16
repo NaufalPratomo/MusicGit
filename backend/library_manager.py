@@ -231,7 +231,11 @@ class LibraryManager:
         self.heal_mp4_audio_files(folder_path)
         meta = self._read_musicgit_meta(folder_path)
         cover_path = self._find_cover_in_dir(folder_path)
-        audio_files = sorted(self._get_audio_files(folder_path), key=lambda f: f.name.lower())
+        def _sort_key(f: Path):
+            match = re.match(r"^(\d+)", f.name)
+            return (int(match.group(1)), f.name.lower()) if match else (999999, f.name.lower())
+
+        audio_files = sorted(self._get_audio_files(folder_path), key=_sort_key)
 
         tracks = []
         total_duration = 0
@@ -374,6 +378,37 @@ class LibraryManager:
         meta = self._read_musicgit_meta(path)
         import time
         meta["last_sync"] = timestamp or time.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return self._write_musicgit_meta(path, meta)
+
+    def update_track_map(
+        self,
+        folder_path: str,
+        track_entries: Optional[Dict[str, str]] = None,
+        rename_map: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        """Persist filename -> track_id mappings in .musicgit.json and migrate keys after renames."""
+        path = Path(folder_path)
+        if not path.exists() or not path.is_dir():
+            return False
+        meta = self._read_musicgit_meta(path)
+        track_map = meta.get("track_map")
+        if not isinstance(track_map, dict):
+            track_map = {}
+
+        if rename_map:
+            updated_map = {}
+            for fname, tid in track_map.items():
+                new_fname = rename_map.get(fname, fname)
+                if (path / new_fname).exists():
+                    updated_map[new_fname] = tid
+            track_map = updated_map
+
+        if track_entries:
+            for fname, tid in track_entries.items():
+                if fname and tid:
+                    track_map[fname] = str(tid)
+
+        meta["track_map"] = track_map
         return self._write_musicgit_meta(path, meta)
 
     def sync_playlist_lyrics(

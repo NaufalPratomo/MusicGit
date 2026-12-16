@@ -10,7 +10,9 @@ import re
 import shutil
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import yt_dlp
@@ -155,12 +157,13 @@ class PlaylistDownloader:
             unique_artists = {t.get("artist") for t in tracks if t.get("artist")}
             album_artist = "Various Artists" if len(unique_artists) > 1 else (list(unique_artists)[0] if unique_artists else "Various Artists")
         is_compilation = options.get("is_compilation", True if len(tracks) > 1 else False)
+        total_playlist_tracks = int(options.get("total_tracks") or len(tracks))
+        sync_comparison = options.get("sync_comparison")
 
         lang = str(options.get("language") or "").lower()
         if not lang or lang not in ("en", "id"):
             try:
                 import json
-                from pathlib import Path
                 cfg_p = Path(__file__).resolve().parent.parent / "config.json"
                 if cfg_p.exists():
                     cfg_data = json.loads(cfg_p.read_text(encoding="utf-8"))
@@ -176,7 +179,24 @@ class PlaylistDownloader:
             self._add_log(job, f"[Download] Memulai proses {len(tracks)} lagu ke: {target_dir}")
             self._add_log(job, f"[Konfigurasi] Format: MP3 {bitrate} kbps | Album: '{album_name}' | Artis Album: '{album_artist}'")
 
+        if isinstance(sync_comparison, list) and sync_comparison:
+            try:
+                reorder_res = self.reorder_synced_folder(
+                    folder_path=target_dir,
+                    all_comparison=sync_comparison,
+                    filename_template=filename_template,
+                )
+                renamed_cnt = reorder_res.get("renamed_count", 0)
+                if renamed_cnt > 0:
+                    if is_en:
+                        self._add_log(job, f"[Sync Order] Reordered {renamed_cnt} existing local tracks to match remote playlist order.")
+                    else:
+                        self._add_log(job, f"[Urutan Sync] Menyelaraskan urutan {renamed_cnt} lagu lokal agar sesuai playlist asli.")
+            except Exception as e:
+                logger.warning(f"Failed to reorder existing tracks in {target_dir}: {e}")
+
         playlist_cover_saved = False
+        downloaded_track_map: Dict[str, str] = {}
 
         for idx, track in enumerate(tracks, start=1):
             track_id = str(track["id"])
@@ -382,13 +402,15 @@ class PlaylistDownloader:
                     album=album_name,
                     album_artist=album_artist,
                     is_compilation=is_compilation,
-                    total_tracks=len(tracks),
+                    total_tracks=total_playlist_tracks,
                     year=time.strftime("%Y"),
                     genre="Music",
                     cover_bytes=cover_bytes,
                     lyrics_text=lyrics_text,
+                    track_id=track_id,
                 )
 
+                downloaded_track_map[final_filename] = track_id
                 track_state["status"] = "completed"
                 track_state["progress"] = 100.0
                 track_state["file_path"] = final_audio_path
@@ -443,6 +465,8 @@ class PlaylistDownloader:
                     playlist_title=playlist_title,
                     auto_sync=True,
                 )
+            if downloaded_track_map:
+                library_manager.update_track_map(target_dir, track_entries=downloaded_track_map)
             library_manager.update_sync_timestamp(target_dir, time.strftime("%Y-%m-%dT%H:%M:%SZ"))
         except Exception as e:
             logger.warning(f"Failed to auto-link .musicgit.json in {target_dir}: {e}")
@@ -478,6 +502,153 @@ class PlaylistDownloader:
         secs = int(seconds % 60)
         return f"{mins}:{secs:02d}"
 
+    @staticmethod
+    def _normalize_match_text(text: str) -> str:
+        """Normalize title/text preserving Unicode alphanumeric characters (supports short & non-Latin titles)."""
+        if not text:
+            return ""
+        return re.sub(r"[\W_]+", "", text.lower(), flags=re.UNICODE)
+
+    @staticmethod
+    def _build_renumbered_filename(old_filename: str, new_index: int, use_num2: bool = True) -> str:
+        """Replace or prepend track number prefix while preserving existing title, ID suffix, and extension."""
+        prefix = f"{new_index:02d}" if use_num2 else str(new_index)
+        match = re.match(r"^\d+(\.\s+|\s+-\s+|\s+)(.+)$", old_filename)
+        if match:
+            sep = match.group(1)
+            rest = match.group(2)
+            candidate = f"{prefix}{sep}{rest}"
+        else:
+            candidate = f"{prefix}. {old_filename}"
+        return sanitize_filename(candidate)
+
+    def reorder_synced_folder(
+        self,
+        folder_path: str,
+        all_comparison: List[Dict[str, Any]],
+        filename_template: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Renumber and rename existing local audio files (and companion .lrc files)
+        so their numbering and Library order match the remote playlist order (1..N).
+        Any unmatched local files are placed after remote tracks (N+1..) to prevent collisions.
+        """
+        folder = Path(folder_path)
+        if not folder.exists() or not folder.is_dir():
+            return {"renamed_count": 0, "rename_map": {}}
+
+        from .library_manager import AUDIO_EXTENSIONS, library_manager
+
+        tpl = filename_template or "{num2}. {title}.mp3"
+        use_num2 = "{num2}" in tpl or "{num}" not in tpl
+        total_remote = len(all_comparison)
+
+        disk_files = {
+            f.name: f
+            for f in folder.iterdir()
+            if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS
+        }
+        if not disk_files:
+            return {"renamed_count": 0, "rename_map": {}}
+
+        assignments: List[tuple] = []  # (old_filename, target_index, track_id)
+        claimed_old_names = set()
+
+        for pos, item in enumerate(all_comparison, start=1):
+            remote_idx = int(item.get("index") or pos)
+            matching_file = item.get("matching_file")
+            if matching_file and matching_file in disk_files and matching_file not in claimed_old_names:
+                claimed_old_names.add(matching_file)
+                assignments.append((matching_file, remote_idx, item.get("id")))
+
+        # Place any leftover/unmatched local files after the remote playlist range
+        def _disk_sort_key(name: str):
+            m = re.match(r"^(\d+)", name)
+            return (int(m.group(1)), name.lower()) if m else (999999, name.lower())
+
+        leftover_names = sorted((n for n in disk_files if n not in claimed_old_names), key=_disk_sort_key)
+        next_extra_idx = total_remote + 1
+        for leftover in leftover_names:
+            assignments.append((leftover, next_extra_idx, None))
+            next_extra_idx += 1
+
+        total_tracks = max(total_remote, len(assignments))
+        used_targets = set()
+        rename_plan: List[tuple] = []  # (old_name, new_name, target_idx, track_id)
+
+        for old_name, target_idx, tid in assignments:
+            new_name = self._build_renumbered_filename(old_name, target_idx, use_num2=use_num2)
+            # Disambiguate if another file already claimed this exact target name
+            if new_name.lower() in used_targets:
+                stem, ext = os.path.splitext(new_name)
+                counter = 2
+                while f"{stem} ({counter}){ext}".lower() in used_targets:
+                    counter += 1
+                new_name = f"{stem} ({counter}){ext}"
+            used_targets.add(new_name.lower())
+            rename_plan.append((old_name, new_name, target_idx, tid))
+
+        # Two-phase rename to avoid collisions when swapping numbers (e.g. 01 <-> 02)
+        temp_entries: List[tuple] = []  # (temp_audio_path, temp_lrc_path_or_none, final_name, target_idx, tid)
+        rename_map: Dict[str, str] = {}
+        renamed_count = 0
+        run_tag = uuid.uuid4().hex[:8]
+
+        for idx_op, (old_name, new_name, target_idx, tid) in enumerate(rename_plan):
+            if old_name != new_name:
+                old_path = folder / old_name
+                if not old_path.exists():
+                    continue
+                tmp_name = f"__musicgit_sync_{run_tag}_{idx_op}_{new_name}"
+                tmp_path = folder / tmp_name
+                old_lrc = old_path.with_suffix(".lrc")
+                tmp_lrc = None
+                try:
+                    old_path.rename(tmp_path)
+                    if old_lrc.exists() and old_lrc.is_file():
+                        tmp_lrc_cand = tmp_path.with_suffix(".lrc")
+                        old_lrc.rename(tmp_lrc_cand)
+                        tmp_lrc = tmp_lrc_cand
+                    temp_entries.append((tmp_path, tmp_lrc, old_name, new_name, target_idx, tid))
+                except Exception as e:
+                    logger.warning(f"Failed temp rename {old_name} -> {tmp_name}: {e}")
+            else:
+                rename_map[old_name] = new_name
+                metadata_tagger.update_track_number_tag(str(folder / new_name), target_idx, total_tracks)
+
+        matched_id_entries: Dict[str, str] = {}
+        for tmp_path, tmp_lrc, old_name, new_name, target_idx, tid in temp_entries:
+            final_path = folder / new_name
+            try:
+                tmp_path.rename(final_path)
+                if tmp_lrc and tmp_lrc.exists():
+                    final_lrc = final_path.with_suffix(".lrc")
+                    if final_lrc.exists():
+                        final_lrc.unlink()
+                    tmp_lrc.rename(final_lrc)
+                rename_map[old_name] = new_name
+                renamed_count += 1
+                metadata_tagger.update_track_number_tag(str(final_path), target_idx, total_tracks)
+                if tid:
+                    matched_id_entries[new_name] = str(tid)
+            except Exception as e:
+                logger.warning(f"Failed final rename {tmp_path.name} -> {new_name}: {e}")
+
+        for old_name, new_name, _, tid in rename_plan:
+            if old_name == new_name and tid:
+                matched_id_entries[new_name] = str(tid)
+
+        try:
+            library_manager.update_track_map(
+                folder_path,
+                track_entries=matched_id_entries,
+                rename_map=rename_map,
+            )
+        except Exception as e:
+            logger.debug(f"Failed updating track_map after reorder in {folder_path}: {e}")
+
+        return {"renamed_count": renamed_count, "rename_map": rename_map}
+
     def sync_playlist_with_folder(self, playlist_url: str, folder_path: str) -> Dict[str, Any]:
         """
         Compare a YouTube Playlist with an existing local music folder.
@@ -490,49 +661,110 @@ class PlaylistDownloader:
             raise ValueError(folder_scan.get("error", "Gagal memindai folder lokal."))
 
         local_files = folder_scan.get("files", [])
-        
-        # Build lookup set of existing video IDs and normalized title strings
-        existing_ids = set()
-        local_titles = []
+
+        # Build lookup structures for ID matching and exact normalized title matching
+        id_to_file: Dict[str, str] = {}
+        local_entries: List[Dict[str, Any]] = []
 
         for f in local_files:
-            if f.get("youtube_id"):
-                existing_ids.add(f["youtube_id"])
-            # Normalize title for fallback matching
-            clean_t = re.sub(r"[^a-zA-Z0-9]", "", (f.get("title") or f.get("file") or "").lower())
-            if clean_t:
-                local_titles.append((clean_t, f["file"]))
+            fname = f["file"]
+            yt_id = f.get("youtube_id")
+            if yt_id and yt_id not in id_to_file:
+                id_to_file[yt_id] = fname
+
+            raw_title = f.get("title") or ""
+            parsed_title, parsed_artist, _ = metadata_tagger.parse_filename_metadata(fname)
+            cleaned_tag_title, _ = metadata_tagger.clean_title_and_artist(
+                raw_title, raw_artist=f.get("artist"), raw_uploader=None
+            )
+
+            norm_candidates = {
+                self._normalize_match_text(raw_title),
+                self._normalize_match_text(parsed_title),
+                self._normalize_match_text(cleaned_tag_title),
+            }
+            norm_candidates.discard("")
+
+            norm_artist = self._normalize_match_text(f.get("artist") or parsed_artist or "")
+            local_entries.append({
+                "file": fname,
+                "youtube_id": yt_id,
+                "norm_titles": norm_candidates,
+                "norm_artist": norm_artist,
+            })
 
         new_tracks = []
         existing_tracks = []
         all_comparison = []
+        claimed_files = set()
 
         playlist_tracks = playlist_data.get("tracks", [])
-        for track in playlist_tracks:
+        for pos, track in enumerate(playlist_tracks, start=1):
+            track_index = int(track.get("index") or pos)
             v_id = track.get("id")
-            norm_title = re.sub(r"[^a-zA-Z0-9]", "", (track.get("title") or "").lower())
-            
+            raw_remote_title = track.get("title") or ""
+            cleaned_remote_title, _ = metadata_tagger.clean_title_and_artist(
+                raw_remote_title, raw_artist=track.get("artist"), raw_uploader=None
+            )
+            norm_remote_titles = {
+                self._normalize_match_text(raw_remote_title),
+                self._normalize_match_text(cleaned_remote_title),
+            }
+            norm_remote_titles.discard("")
+
             is_existing = False
             matching_file = None
 
-            # 1. Match by YouTube ID
-            if v_id and v_id in existing_ids:
-                is_existing = True
-                for f in local_files:
-                    if f.get("youtube_id") == v_id:
-                        matching_file = f["file"]
-                        break
-            
-            # 2. Match by normalized title if ID not matched
-            if not is_existing and norm_title and len(norm_title) >= 4:
-                for lt, fname in local_titles:
-                    if norm_title in lt or lt in norm_title:
+            # 1. Match by source track ID (filename {id}, MUSICGIT_ID tag, or .musicgit.json track_map)
+            if v_id and v_id in id_to_file:
+                cand_file = id_to_file[v_id]
+                if cand_file not in claimed_files:
+                    is_existing = True
+                    matching_file = cand_file
+                    claimed_files.add(cand_file)
+                else:
+                    # Exact ID match even if another remote entry referenced same ID
+                    is_existing = True
+                    matching_file = cand_file
+
+            # 2. Exact normalized title match (supports short titles like "Dia" and non-Latin scripts)
+            if not is_existing and norm_remote_titles:
+                for entry in local_entries:
+                    if entry["file"] in claimed_files:
+                        continue
+                    if norm_remote_titles & entry["norm_titles"]:
                         is_existing = True
-                        matching_file = fname
+                        matching_file = entry["file"]
+                        claimed_files.add(entry["file"])
+                        break
+
+            # 3. Safe fallback: exact match when filename/tag combined artist+title or minor suffix difference (>= 8 chars)
+            if not is_existing and norm_remote_titles:
+                norm_remote_artist = self._normalize_match_text(track.get("artist") or "")
+                for entry in local_entries:
+                    if entry["file"] in claimed_files:
+                        continue
+                    for rt in norm_remote_titles:
+                        if norm_remote_artist and f"{norm_remote_artist}{rt}" in entry["norm_titles"]:
+                            is_existing = True
+                            matching_file = entry["file"]
+                            claimed_files.add(entry["file"])
+                            break
+                        if len(rt) >= 8:
+                            for lt in entry["norm_titles"]:
+                                if len(lt) >= 8 and abs(len(rt) - len(lt)) <= 4 and (rt in lt or lt in rt):
+                                    is_existing = True
+                                    matching_file = entry["file"]
+                                    claimed_files.add(entry["file"])
+                                    break
+                            if is_existing:
+                                break
+                    if is_existing:
                         break
 
             item_info = {
                 **track,
+                "index": track_index,
                 "is_existing": is_existing,
                 "matching_file": matching_file,
             }
@@ -551,6 +783,7 @@ class PlaylistDownloader:
             "folder_path": folder_path,
             "folder_name": folder_scan.get("folder_name", ""),
             "total_playlist_tracks": len(playlist_tracks),
+            "total_remote_tracks": len(playlist_tracks),
             "total_local_tracks": len(local_files),
             "existing_count": len(existing_tracks),
             "new_count": len(new_tracks),
