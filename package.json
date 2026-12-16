@@ -1,6 +1,6 @@
 {
   "name": "musicgit",
-  "version": "2.3.3",
+  "version": "2.3.4",
   "description": "Multi-Platform Playlist Remote Sync & Desktop/Android Music Player",
   "author": "Naufal Pratomo",
   "main": "frontend/app.js",
